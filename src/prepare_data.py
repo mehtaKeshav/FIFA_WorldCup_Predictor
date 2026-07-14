@@ -2,6 +2,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from elo import add_elo_features
+from prepare_form_features import add_recent_form_features
 
 
 RAW_DATA_PATH = Path("data/raw/results.csv")
@@ -88,6 +90,7 @@ def clean_data(df: pd.DataFrame) -> pd.DataFrame:
         .sort_values("date")
         .reset_index(drop=True)
     )
+    print(cleaned)
 
     return cleaned
 
@@ -136,6 +139,13 @@ def main() -> None:
     raw_df = load_data(RAW_DATA_PATH)
     cleaned_df = clean_data(raw_df)
     prepared_df = add_target(cleaned_df)
+    prepared_df, final_ratings = add_elo_features(
+        prepared_df
+    )
+    prepared_df = add_recent_form_features(
+        prepared_df,
+        window=5,
+    )
 
     save_data(
         prepared_df,
@@ -161,6 +171,17 @@ def main() -> None:
         f"\nCleaned data saved to: "
         f"{PROCESSED_DATA_PATH.resolve()}"
     )
+
+    top_teams = sorted(
+        final_ratings.items(),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+
+    print("\nFinal Elo ratings:")
+
+    for team, rating in top_teams[:10]:
+        print(f"{team}: {rating:.2f}")
 
 
 if __name__ == "__main__":
