@@ -1,4 +1,7 @@
+from __future__ import annotations
+
 from collections import defaultdict, deque
+from typing import Deque, TypedDict
 
 import numpy as np
 import pandas as pd
@@ -7,42 +10,77 @@ import pandas as pd
 FORM_WINDOW = 5
 
 
+class MatchHistoryEntry(TypedDict):
+    points: int
+    goals_for: int
+    goals_against: int
+    draw: int
+
+
 def add_recent_form_features(
     df: pd.DataFrame,
     window: int = FORM_WINDOW,
 ) -> pd.DataFrame:
     """
-    Add features based only on matches played before each match.
+    Add leakage-safe recent-form features.
 
-    Features use each team's previous `window` matches.
+    For every match, features are calculated from each team's previous
+    ``window`` matches only. The current match is added to team history
+    after its features have been recorded.
     """
+
+    if window <= 0:
+        raise ValueError("window must be greater than zero.")
+
+    required_columns = {
+        "date",
+        "home_team",
+        "away_team",
+        "home_score",
+        "away_score",
+    }
+
+    missing_columns = required_columns.difference(df.columns)
+
+    if missing_columns:
+        raise ValueError(
+            "Cannot create recent-form features. Missing columns: "
+            f"{sorted(missing_columns)}"
+        )
 
     matches = (
         df.copy()
-        .sort_values("date")
+        .sort_values(["date", "home_team", "away_team"])
         .reset_index(drop=True)
     )
 
-    team_history = defaultdict(
+    team_history: defaultdict[
+        str,
+        Deque[MatchHistoryEntry],
+    ] = defaultdict(
         lambda: deque(maxlen=window)
     )
 
-    home_points_avg = []
-    away_points_avg = []
+    home_points_avg: list[float] = []
+    away_points_avg: list[float] = []
 
-    home_goals_for_avg = []
-    away_goals_for_avg = []
+    home_goals_for_avg: list[float] = []
+    away_goals_for_avg: list[float] = []
 
-    home_goals_against_avg = []
-    away_goals_against_avg = []
+    home_goals_against_avg: list[float] = []
+    away_goals_against_avg: list[float] = []
 
-    home_draw_rate = []
-    away_draw_rate = []
+    home_draw_rate: list[float] = []
+    away_draw_rate: list[float] = []
 
-    home_matches_available = []
-    away_matches_available = []
+    home_matches_available: list[int] = []
+    away_matches_available: list[int] = []
 
-    def calculate_form(history: deque) -> dict:
+    def calculate_form(
+        history: Deque[MatchHistoryEntry],
+    ) -> dict[str, float | int]:
+        """Summarize one team's available pre-match history."""
+
         if not history:
             return {
                 "points_avg": 0.0,
@@ -53,26 +91,47 @@ def add_recent_form_features(
             }
 
         return {
-            "points_avg": np.mean(
-                [match["points"] for match in history]
+            "points_avg": float(
+                np.mean(
+                    [
+                        match["points"]
+                        for match in history
+                    ]
+                )
             ),
-            "goals_for_avg": np.mean(
-                [match["goals_for"] for match in history]
+            "goals_for_avg": float(
+                np.mean(
+                    [
+                        match["goals_for"]
+                        for match in history
+                    ]
+                )
             ),
-            "goals_against_avg": np.mean(
-                [match["goals_against"] for match in history]
+            "goals_against_avg": float(
+                np.mean(
+                    [
+                        match["goals_against"]
+                        for match in history
+                    ]
+                )
             ),
-            "draw_rate": np.mean(
-                [match["draw"] for match in history]
+            "draw_rate": float(
+                np.mean(
+                    [
+                        match["draw"]
+                        for match in history
+                    ]
+                )
             ),
             "matches_available": len(history),
         }
 
-    for _, row in matches.iterrows():
-        home_team = row["home_team"]
-        away_team = row["away_team"]
+    for row in matches.itertuples(index=False):
+        home_team = str(row.home_team)
+        away_team = str(row.away_team)
 
-        # Read history before updating with the current match.
+        # Calculate features before adding the current result. This is
+        # what prevents target leakage.
         home_form = calculate_form(
             team_history[home_team]
         )
@@ -82,42 +141,42 @@ def add_recent_form_features(
         )
 
         home_points_avg.append(
-            home_form["points_avg"]
+            float(home_form["points_avg"])
         )
         away_points_avg.append(
-            away_form["points_avg"]
+            float(away_form["points_avg"])
         )
 
         home_goals_for_avg.append(
-            home_form["goals_for_avg"]
+            float(home_form["goals_for_avg"])
         )
         away_goals_for_avg.append(
-            away_form["goals_for_avg"]
+            float(away_form["goals_for_avg"])
         )
 
         home_goals_against_avg.append(
-            home_form["goals_against_avg"]
+            float(home_form["goals_against_avg"])
         )
         away_goals_against_avg.append(
-            away_form["goals_against_avg"]
+            float(away_form["goals_against_avg"])
         )
 
         home_draw_rate.append(
-            home_form["draw_rate"]
+            float(home_form["draw_rate"])
         )
         away_draw_rate.append(
-            away_form["draw_rate"]
-        ) 
+            float(away_form["draw_rate"])
+        )
 
         home_matches_available.append(
-            home_form["matches_available"]
+            int(home_form["matches_available"])
         )
         away_matches_available.append(
-            away_form["matches_available"]
+            int(away_form["matches_available"])
         )
 
-        home_score = int(row["home_score"])
-        away_score = int(row["away_score"])
+        home_score = int(row.home_score)
+        away_score = int(row.away_score)
 
         if home_score > away_score:
             home_points = 3
@@ -150,52 +209,63 @@ def add_recent_form_features(
             }
         )
 
-    matches["home_points_avg_5"] = home_points_avg
-    matches["away_points_avg_5"] = away_points_avg
+    suffix = str(window)
 
-    matches["home_goals_for_avg_5"] = (
+    matches[f"home_points_avg_{suffix}"] = (
+        home_points_avg
+    )
+    matches[f"away_points_avg_{suffix}"] = (
+        away_points_avg
+    )
+
+    matches[f"home_goals_for_avg_{suffix}"] = (
         home_goals_for_avg
     )
-    matches["away_goals_for_avg_5"] = (
+    matches[f"away_goals_for_avg_{suffix}"] = (
         away_goals_for_avg
     )
 
-    matches["home_goals_against_avg_5"] = (
+    matches[f"home_goals_against_avg_{suffix}"] = (
         home_goals_against_avg
     )
-    matches["away_goals_against_avg_5"] = (
+    matches[f"away_goals_against_avg_{suffix}"] = (
         away_goals_against_avg
     )
 
-    matches["home_draw_rate_5"] = home_draw_rate
-    matches["away_draw_rate_5"] = away_draw_rate
+    matches[f"home_draw_rate_{suffix}"] = (
+        home_draw_rate
+    )
+    matches[f"away_draw_rate_{suffix}"] = (
+        away_draw_rate
+    )
 
-    matches["home_form_matches"] = (
+    matches[f"home_form_matches_{suffix}"] = (
         home_matches_available
     )
-    matches["away_form_matches"] = (
+    matches[f"away_form_matches_{suffix}"] = (
         away_matches_available
     )
 
-    # Difference features are easier for the model to interpret.
-    matches["points_form_difference"] = (
-        matches["home_points_avg_5"]
-        - matches["away_points_avg_5"]
+    # These extra summaries are not required by the current model,
+    # but are retained for later feature experiments.
+    matches[f"points_form_difference_{suffix}"] = (
+        matches[f"home_points_avg_{suffix}"]
+        - matches[f"away_points_avg_{suffix}"]
     )
 
-    matches["attack_form_difference"] = (
-        matches["home_goals_for_avg_5"]
-        - matches["away_goals_for_avg_5"]
+    matches[f"attack_form_difference_{suffix}"] = (
+        matches[f"home_goals_for_avg_{suffix}"]
+        - matches[f"away_goals_for_avg_{suffix}"]
     )
 
-    matches["defense_form_difference"] = (
-        matches["away_goals_against_avg_5"]
-        - matches["home_goals_against_avg_5"]
+    matches[f"defense_form_difference_{suffix}"] = (
+        matches[f"away_goals_against_avg_{suffix}"]
+        - matches[f"home_goals_against_avg_{suffix}"]
     )
 
-    matches["draw_form_average"] = (
-        matches["home_draw_rate_5"]
-        + matches["away_draw_rate_5"]
-    ) / 2
+    matches[f"draw_form_average_{suffix}"] = (
+        matches[f"home_draw_rate_{suffix}"]
+        + matches[f"away_draw_rate_{suffix}"]
+    ) / 2.0
 
     return matches
