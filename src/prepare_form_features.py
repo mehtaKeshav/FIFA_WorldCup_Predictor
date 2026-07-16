@@ -2,9 +2,19 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from typing import Deque, TypedDict
-
+from pathlib import Path
 import numpy as np
 import pandas as pd
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+CLEANED_RESULTS_PATH = (
+    PROJECT_ROOT
+    / "data"
+    / "processed"
+    / "cleaned_results.csv"
+)
 
 
 FORM_WINDOW = 5
@@ -269,3 +279,207 @@ def add_recent_form_features(
     ) / 2.0
 
     return matches
+
+
+def _get_latest_known_elo(
+    history: pd.DataFrame,
+    team: str,
+) -> float:
+    """
+    Return the latest available pre-match Elo for a team.
+
+    This is usable for inference, although recomputing the final Elo
+    through src/elo.py would be more exact because this value is from
+    immediately before the team's latest recorded match.
+    """
+
+    home_ratings = (
+        history.loc[
+            history["home_team"].eq(team),
+            ["date", "home_elo_before"],
+        ]
+        .rename(
+            columns={
+                "home_elo_before": "elo",
+            }
+        )
+    )
+
+    away_ratings = (
+        history.loc[
+            history["away_team"].eq(team),
+            ["date", "away_elo_before"],
+        ]
+        .rename(
+            columns={
+                "away_elo_before": "elo",
+            }
+        )
+    )
+
+    team_ratings = (
+        pd.concat(
+            [home_ratings, away_ratings],
+            ignore_index=True,
+        )
+        .dropna(subset=["elo"])
+        .sort_values("date")
+    )
+
+    if team_ratings.empty:
+        raise ValueError(
+            f"No Elo rating was found for team: {team}"
+        )
+
+    return float(team_ratings.iloc[-1]["elo"])
+
+
+def build_match_features(
+    home_team: str,
+    away_team: str,
+    feature_columns: list[str],
+    window: int = FORM_WINDOW,
+) -> dict[str, object]:
+    """
+    Build the numerical feature row for one future match.
+    """
+
+    if not CLEANED_RESULTS_PATH.exists():
+        raise FileNotFoundError(
+            "Historical match data was not found at: "
+            f"{CLEANED_RESULTS_PATH}"
+        )
+
+    history = pd.read_csv(
+        CLEANED_RESULTS_PATH,
+        parse_dates=["date"],
+    )
+
+    required_columns = {
+        "date",
+        "home_team",
+        "away_team",
+        "home_score",
+        "away_score",
+        "home_elo_before",
+        "away_elo_before",
+    }
+
+    missing_columns = required_columns.difference(
+        history.columns
+    )
+
+    if missing_columns:
+        raise ValueError(
+            "Historical dataset is missing columns: "
+            f"{sorted(missing_columns)}"
+        )
+
+    known_teams = set(
+        history["home_team"].astype(str)
+    ).union(
+        history["away_team"].astype(str)
+    )
+
+    unknown_teams = [
+        team
+        for team in [home_team, away_team]
+        if team not in known_teams
+    ]
+
+    if unknown_teams:
+        raise ValueError(
+            "Teams not found in historical data: "
+            f"{unknown_teams}"
+        )
+
+    future_date = (
+        history["date"].max()
+        + pd.Timedelta(days=1)
+    )
+
+    # Scores are placeholders only. Recent-form features are calculated
+    # before this row is added to team history, preventing leakage.
+    future_match = pd.DataFrame(
+        [
+            {
+                "date": future_date,
+                "home_team": home_team,
+                "away_team": away_team,
+                "home_score": 0,
+                "away_score": 0,
+            }
+        ]
+    )
+
+    combined = pd.concat(
+        [history, future_match],
+        ignore_index=True,
+        sort=False,
+    )
+
+    featured_matches = add_recent_form_features(
+        combined,
+        window=window,
+    )
+
+    prediction_rows = featured_matches.loc[
+        featured_matches["date"].eq(future_date)
+        & featured_matches["home_team"].eq(home_team)
+        & featured_matches["away_team"].eq(away_team)
+    ]
+
+    if prediction_rows.empty:
+        raise RuntimeError(
+            "The future match row was not created."
+        )
+
+    prediction_row = prediction_rows.iloc[-1].copy()
+
+    suffix = str(window)
+
+    # Calculate the current Elo difference.
+    home_elo = _get_latest_known_elo(
+        history=history,
+        team=home_team,
+    )
+
+    away_elo = _get_latest_known_elo(
+        history=history,
+        team=away_team,
+    )
+
+    prediction_row["elo_difference"] = (
+        home_elo - away_elo
+    )
+
+    # These formulas match the values in cleaned_results.csv.
+    prediction_row[
+        f"home_attack_matchup_{suffix}"
+    ] = (
+        prediction_row[
+            f"home_goals_for_avg_{suffix}"
+        ]
+        - prediction_row[
+            f"away_goals_against_avg_{suffix}"
+        ]
+    )
+
+    prediction_row[
+        f"away_attack_matchup_{suffix}"
+    ] = (
+        prediction_row[
+            f"away_goals_for_avg_{suffix}"
+        ]
+        - prediction_row[
+            f"home_goals_against_avg_{suffix}"
+        ]
+    )
+
+    return {
+        column: prediction_row.get(
+            column,
+            np.nan,
+        )
+        for column in feature_columns
+    }
